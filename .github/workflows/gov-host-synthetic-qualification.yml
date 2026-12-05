@@ -1,0 +1,82 @@
+name: Gov synthetic host qualification
+on: workflow_dispatch
+permissions: {}
+jobs:
+  qualify:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Qualify a transient worker using synthetic bytes only
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$RUN_ATTEMPT" == 1 && "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(uname -m)" == x86_64 ]]
+          for x in systemd-run systemctl python3 findmnt nsenter ip; do command -v "$x" >/dev/null; done
+          [[ "$(findmnt -n -o FSTYPE /sys/fs/cgroup)" == cgroup2 ]]
+          u="govsynthetic-${RUN_ID}"
+          claim="/run/${u}.claim"
+          # Keep the claim until the VM is destroyed, even on failure.
+          sudo /usr/bin/mkdir "$claim"
+          started=0
+          complete=0
+          cleanup() {
+            if [[ "$started" == 1 && "$complete" != 1 ]]; then
+              sudo systemctl stop "$u.service" >/dev/null 2>&1 || true
+              printf 'PARTIAL_OR_UNKNOWN_NO_REPLAY\n'
+            fi
+          }
+          trap cleanup EXIT
+          printf 'SYNTHETIC_RECEIPT workflow=%s run=%s attempt=%s\n' "$WORKFLOW_SHA" "$RUN_ID" "$RUN_ATTEMPT"
+          # Mark this before submission, so uncertainty is never retried.
+          started=1
+          sudo systemd-run --quiet --unit="$u"             --property=User=nobody --property=Group=nogroup             --property=CPUQuota=200% --property=MemoryMax=2147483648             --property=TasksMax=64 --property=RuntimeMaxSec=180             --property=TimeoutStopSec=10 --property=KillMode=control-group             --property=PrivateNetwork=yes --property=PrivateDevices=yes             --property=ProtectHome=yes --property=ProtectSystem=strict             --property=ProtectControlGroups=yes --property=ProtectKernelTunables=yes             --property=ProtectKernelModules=yes --property=NoNewPrivileges=yes             --property=RestrictNamespaces=yes --property=CapabilityBoundingSet=             --property='InaccessiblePaths=/run /dev/shm'             --property='TemporaryFileSystem=/tmp:rw,size=2147483648,mode=1777'             --property='ReadWritePaths=/tmp'             --property=StandardOutput=null --property=StandardError=null             /usr/bin/env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -I -B -c '
+          import os, pathlib, socket, subprocess, time
+          assert os.getuid() != 0
+          block = os.statvfs("/tmp")
+          assert 0 < block.f_frsize * block.f_blocks <= 2147483648
+          assert not pathlib.Path("/run").is_dir() or not os.access("/run", os.R_OK)
+          assert not os.access("/github", os.W_OK)
+          assert not os.access("/sys/fs/cgroup/cgroup.procs", os.W_OK)
+          s = socket.socket()
+          s.settimeout(1)
+          try:
+              s.connect(("192.0.2.1", 9))
+          except OSError as e:
+              assert e.errno in (1, 13, 101, 113), "unexpected network failure"
+          else:
+              raise RuntimeError("unexpected egress")
+          p = subprocess.Popen(["/usr/bin/sleep", "120"])
+          pathlib.Path("/tmp/qualified").write_text(str(p.pid), encoding="ascii")
+          time.sleep(120)
+          '
+          pid=0
+          for i in $(seq 1 30); do
+            pid="$(sudo systemctl show -p MainPID --value "$u.service")"
+            if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && sudo test -f "/proc/$pid/root/tmp/qualified"; then break; fi
+            sleep 1
+          done
+          [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+          child="$(sudo cat "/proc/$pid/root/tmp/qualified")"
+          [[ "$child" =~ ^[1-9][0-9]*$ && "$child" != "$pid" ]]
+          cg="$(sudo systemctl show -p ControlGroup --value "$u.service")"
+          [[ "$cg" == "/system.slice/$u.service" ]]
+          c="/sys/fs/cgroup$cg"
+          read -r cpu period < "$c/cpu.max"
+          [[ "$cpu" =~ ^[0-9]+$ && "$period" =~ ^[1-9][0-9]*$ && "$cpu" == "$((period*2))" ]]
+          [[ "$(cat "$c/memory.max")" == 2147483648 && "$(cat "$c/pids.max")" == 64 ]]
+          grep -qx "$pid" "$c/cgroup.procs"
+          grep -qx "$child" "$c/cgroup.procs"
+          [[ "$(sudo readlink "/proc/$pid/ns/net")" != "$(readlink /proc/self/ns/net)" ]]
+          [[ "$(sudo nsenter -t "$pid" -n ip -o link show | wc -l)" == 1 ]]
+          [[ -z "$(sudo nsenter -t "$pid" -n ip route show)" ]]
+          sudo systemctl stop "$u.service"
+          [[ ! -e "/proc/$pid" && ! -e "/proc/$child" ]]
+          if test -e "$c/cgroup.events"; then grep -qx 'populated 0' "$c/cgroup.events"; fi
+          complete=1
+          printf '%s\n' 'BOUNDARY_CHECKS_PASS; VM_LOCAL_CLAIM_ONLY; CROSS_RUN_DURABLE_CLAIM_UNPROVEN; NOT_AUTHORITY_FOR_REAL_INPUTS_OR_GRADLE'
